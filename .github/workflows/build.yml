@@ -4,24 +4,12 @@ on: [push, workflow_dispatch]
 jobs:
   build:
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-java@v5
+      - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
-
-      - name: Use preinstalled Android SDK
-        run: |
-          echo "ANDROID_HOME=$ANDROID_HOME"
-          SDKM="$(command -v sdkmanager || true)"
-          if [ -z "$SDKM" ]; then SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"; fi
-          echo "sdkmanager: $SDKM"
-          "$SDKM" --version
-          yes | "$SDKM" --licenses > /dev/null 2>&1 || true
-          "$SDKM" "platforms;android-34" "build-tools;34.0.0" "platform-tools"
-
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.7'
@@ -57,8 +45,8 @@ jobs:
                   applicationId "com.spboost.widget"
                   minSdk 26
                   targetSdk 34
-                  versionCode 1
-                  versionName "1.0"
+                  versionCode 2
+                  versionName "1.1"
               }
               compileOptions {
                   sourceCompatibility JavaVersion.VERSION_17
@@ -118,6 +106,7 @@ jobs:
           import android.media.session.MediaController;
           import android.media.session.PlaybackState;
           import android.net.Uri;
+          import android.os.SystemClock;
           import android.widget.RemoteViews;
 
           public final class WidgetUi {
@@ -140,11 +129,21 @@ jobs:
               }
 
               public static Intent openIntent(Context c) {
-                  Intent i = new Intent(Intent.ACTION_VIEW, Uri.parse(URL));
+                  return openIntent(c, false);
+              }
+
+              public static Intent openIntent(Context c, boolean autoplay) {
+                  Intent i = new Intent(Intent.ACTION_VIEW,
+                          Uri.parse(autoplay ? URL + "?spboost=play" : URL));
                   i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
                   String pkg = browserPackage(c);
                   if (pkg != null) i.setPackage(pkg);
                   return i;
+              }
+
+              public static String fmt(long ms) {
+                  long t = Math.max(0, ms / 1000);
+                  return (t / 60) + ":" + (t % 60 < 10 ? "0" : "") + (t % 60);
               }
 
               private static PendingIntent cmdPI(Context c, String cmd) {
@@ -173,6 +172,8 @@ jobs:
                   String artist = c.getString(R.string.w_sub_default);
                   boolean playing = false;
                   Bitmap art = null;
+                  long pos = 0, dur = 0;
+                  boolean have = false;
 
                   SessionListenerService s = SessionListenerService.instance;
                   MediaController mc = s == null ? null : s.controller();
@@ -183,17 +184,26 @@ jobs:
                           String a = md.getString(MediaMetadata.METADATA_KEY_ARTIST);
                           if (t != null && !t.isEmpty()) title = t;
                           artist = (a != null && !a.isEmpty()) ? a : c.getString(R.string.w_artist_default);
+                          Long d = md.getLong(MediaMetadata.METADATA_KEY_DURATION);
+                          if (d != null && d > 0) dur = d;
                           art = md.getBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART);
                           if (art == null) art = md.getBitmap(MediaMetadata.METADATA_KEY_ART);
                       }
                       PlaybackState ps = mc.getPlaybackState();
-                      playing = ps != null && ps.getState() == PlaybackState.STATE_PLAYING;
+                      if (ps != null) {
+                          playing = ps.getState() == PlaybackState.STATE_PLAYING;
+                          pos = SessionListenerService.positionMs(ps);
+                          have = true;
+                      }
                   }
 
                   rv.setTextViewText(R.id.title, title);
                   rv.setTextViewText(R.id.artist, artist);
                   rv.setTextViewText(R.id.btnPlay, playing ? "\u23F8\uFE0E" : "\u25B6\uFE0E");
                   rv.setImageViewBitmap(R.id.cover, scaled(art));
+                  rv.setTextViewText(R.id.pos, have
+                          ? fmt(pos) + (dur > 0 ? " / " + fmt(dur) : "")
+                          : "\u2014");
 
                   PendingIntent open = openPI(c);
                   rv.setOnClickPendingIntent(R.id.coverWrap, open);
@@ -201,6 +211,8 @@ jobs:
                   rv.setOnClickPendingIntent(R.id.btnPrev, cmdPI(c, "prev"));
                   rv.setOnClickPendingIntent(R.id.btnPlay, cmdPI(c, "toggle"));
                   rv.setOnClickPendingIntent(R.id.btnNext, cmdPI(c, "next"));
+                  rv.setOnClickPendingIntent(R.id.btnBack15, cmdPI(c, "back15"));
+                  rv.setOnClickPendingIntent(R.id.btnFwd15, cmdPI(c, "fwd15"));
                   return rv;
               }
 
@@ -236,8 +248,14 @@ jobs:
                   if (a != null && a.startsWith(WidgetUi.PREFIX)) {
                       String cmd = a.substring(WidgetUi.PREFIX.length());
                       SessionListenerService s = SessionListenerService.instance;
-                      boolean ok = s != null && s.handle(cmd);
-                      if (!ok) mediaKey(context, cmd);
+                      if ("toggle".equals(cmd) && (s == null || s.controller() == null)) {
+                          try { context.startActivity(WidgetUi.openIntent(context, true)); } catch (Exception ignored) {}
+                      } else if ("back15".equals(cmd) || "fwd15".equals(cmd)) {
+                          if (s != null) s.handle(cmd);
+                      } else {
+                          boolean ok = s != null && s.handle(cmd);
+                          if (!ok) mediaKey(context, cmd);
+                      }
                       final Context app = context.getApplicationContext();
                       new Handler(Looper.getMainLooper()).postDelayed(new Runnable() {
                           @Override public void run() { WidgetUi.updateAll(app); }
@@ -268,6 +286,7 @@ jobs:
           import android.media.session.MediaController;
           import android.media.session.MediaSessionManager;
           import android.media.session.PlaybackState;
+          import android.os.SystemClock;
           import android.service.notification.NotificationListenerService;
           import android.service.notification.StatusBarNotification;
           import java.util.List;
@@ -327,6 +346,17 @@ jobs:
 
               public MediaController controller() { return mc; }
 
+              public static long positionMs(PlaybackState ps) {
+                  if (ps == null) return 0;
+                  long p = ps.getPosition();
+                  if (p < 0) return 0;
+                  if (ps.getState() == PlaybackState.STATE_PLAYING) {
+                      long dt = SystemClock.elapsedRealtime() - ps.getLastPositionUpdateTime();
+                      if (dt > 0) p += (long) (dt * ps.getPlaybackSpeed());
+                  }
+                  return p;
+              }
+
               private void pick() {
                   try { choose(msm.getActiveSessions(cn)); }
                   catch (SecurityException e) { setController(null); }
@@ -369,6 +399,17 @@ jobs:
                       PlaybackState ps = m.getPlaybackState();
                       boolean playing = ps != null && ps.getState() == PlaybackState.STATE_PLAYING;
                       if (playing) t.pause(); else t.play();
+                      return true;
+                  }
+                  if ("back15".equals(cmd) || "fwd15".equals(cmd)) {
+                      PlaybackState ps = m.getPlaybackState();
+                      if (ps == null || (ps.getActions() & PlaybackState.ACTION_SEEK_TO) == 0) return false;
+                      long pos = positionMs(ps) + ("fwd15".equals(cmd) ? 15000 : -15000);
+                      if (pos < 0) pos = 0;
+                      MediaMetadata md = m.getMetadata();
+                      long dur = md == null ? 0 : md.getLong(MediaMetadata.METADATA_KEY_DURATION);
+                      if (dur > 0 && pos > dur) pos = dur;
+                      t.seekTo(pos);
                       return true;
                   }
                   return false;
@@ -527,86 +568,126 @@ jobs:
           <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
               android:layout_width="match_parent"
               android:layout_height="match_parent"
-              android:orientation="horizontal"
+              android:orientation="vertical"
               android:gravity="center_vertical"
               android:background="@drawable/widget_bg"
               android:padding="8dp">
-              <FrameLayout
-                  android:id="@+id/coverWrap"
-                  android:layout_width="48dp"
-                  android:layout_height="48dp"
-                  android:background="@drawable/cover_bg">
-                  <TextView
-                      android:layout_width="match_parent"
-                      android:layout_height="match_parent"
-                      android:gravity="center"
-                      android:text="&#x266A;"
-                      android:textColor="#1ED760"
-                      android:textSize="22sp"/>
-                  <ImageView
-                      android:id="@+id/cover"
-                      android:layout_width="match_parent"
-                      android:layout_height="match_parent"
-                      android:scaleType="centerCrop"
-                      android:contentDescription="@string/app_name"/>
-              </FrameLayout>
               <LinearLayout
-                  android:id="@+id/info"
-                  android:layout_width="0dp"
+                  android:layout_width="match_parent"
                   android:layout_height="wrap_content"
-                  android:layout_weight="1"
-                  android:orientation="vertical"
-                  android:paddingStart="10dp"
-                  android:paddingEnd="6dp">
-                  <TextView
-                      android:id="@+id/title"
-                      android:layout_width="match_parent"
+                  android:orientation="horizontal"
+                  android:gravity="center_vertical">
+                  <FrameLayout
+                      android:id="@+id/coverWrap"
+                      android:layout_width="48dp"
+                      android:layout_height="48dp"
+                      android:background="@drawable/cover_bg">
+                      <TextView
+                          android:layout_width="match_parent"
+                          android:layout_height="match_parent"
+                          android:gravity="center"
+                          android:text="&#x266A;"
+                          android:textColor="#1ED760"
+                          android:textSize="22sp"/>
+                      <ImageView
+                          android:id="@+id/cover"
+                          android:layout_width="match_parent"
+                          android:layout_height="match_parent"
+                          android:scaleType="centerCrop"
+                          android:contentDescription="@string/app_name"/>
+                  </FrameLayout>
+                  <LinearLayout
+                      android:id="@+id/info"
+                      android:layout_width="0dp"
                       android:layout_height="wrap_content"
-                      android:text="@string/w_title_default"
+                      android:layout_weight="1"
+                      android:orientation="vertical"
+                      android:paddingStart="10dp"
+                      android:paddingEnd="6dp">
+                      <TextView
+                          android:id="@+id/title"
+                          android:layout_width="match_parent"
+                          android:layout_height="wrap_content"
+                          android:text="@string/w_title_default"
+                          android:textColor="#FFFFFF"
+                          android:textSize="14sp"
+                          android:maxLines="1"
+                          android:ellipsize="end"/>
+                      <TextView
+                          android:id="@+id/artist"
+                          android:layout_width="match_parent"
+                          android:layout_height="wrap_content"
+                          android:text="@string/w_sub_default"
+                          android:textColor="#B3B3B3"
+                          android:textSize="11sp"
+                          android:maxLines="1"
+                          android:ellipsize="end"/>
+                  </LinearLayout>
+                  <TextView
+                      android:id="@+id/btnPrev"
+                      android:layout_width="40dp"
+                      android:layout_height="40dp"
+                      android:layout_marginStart="4dp"
+                      android:background="@drawable/btn_bg"
+                      android:gravity="center"
+                      android:text="&#x23EE;&#xFE0E;"
                       android:textColor="#FFFFFF"
-                      android:textSize="14sp"
-                      android:maxLines="1"
-                      android:ellipsize="end"/>
+                      android:textSize="18sp"/>
                   <TextView
-                      android:id="@+id/artist"
-                      android:layout_width="match_parent"
-                      android:layout_height="wrap_content"
-                      android:text="@string/w_sub_default"
-                      android:textColor="#B3B3B3"
-                      android:textSize="11sp"
-                      android:maxLines="1"
-                      android:ellipsize="end"/>
+                      android:id="@+id/btnPlay"
+                      android:layout_width="46dp"
+                      android:layout_height="46dp"
+                      android:layout_marginStart="6dp"
+                      android:background="@drawable/btn_play_bg"
+                      android:gravity="center"
+                      android:text="&#x25B6;&#xFE0E;"
+                      android:textColor="#000000"
+                      android:textSize="20sp"/>
+                  <TextView
+                      android:id="@+id/btnNext"
+                      android:layout_width="40dp"
+                      android:layout_height="40dp"
+                      android:layout_marginStart="6dp"
+                      android:background="@drawable/btn_bg"
+                      android:gravity="center"
+                      android:text="&#x23ED;&#xFE0E;"
+                      android:textColor="#FFFFFF"
+                      android:textSize="18sp"/>
               </LinearLayout>
-              <TextView
-                  android:id="@+id/btnPrev"
-                  android:layout_width="40dp"
-                  android:layout_height="40dp"
-                  android:layout_marginStart="4dp"
-                  android:background="@drawable/btn_bg"
-                  android:gravity="center"
-                  android:text="&#x23EE;&#xFE0E;"
-                  android:textColor="#FFFFFF"
-                  android:textSize="18sp"/>
-              <TextView
-                  android:id="@+id/btnPlay"
-                  android:layout_width="46dp"
-                  android:layout_height="46dp"
-                  android:layout_marginStart="6dp"
-                  android:background="@drawable/btn_play_bg"
-                  android:gravity="center"
-                  android:text="&#x25B6;&#xFE0E;"
-                  android:textColor="#000000"
-                  android:textSize="20sp"/>
-              <TextView
-                  android:id="@+id/btnNext"
-                  android:layout_width="40dp"
-                  android:layout_height="40dp"
-                  android:layout_marginStart="6dp"
-                  android:background="@drawable/btn_bg"
-                  android:gravity="center"
-                  android:text="&#x23ED;&#xFE0E;"
-                  android:textColor="#FFFFFF"
-                  android:textSize="18sp"/>
+              <LinearLayout
+                  android:layout_width="match_parent"
+                  android:layout_height="wrap_content"
+                  android:orientation="horizontal"
+                  android:gravity="center_vertical"
+                  android:layout_marginTop="6dp">
+                  <TextView
+                      android:id="@+id/btnBack15"
+                      android:layout_width="64dp"
+                      android:layout_height="34dp"
+                      android:background="@drawable/btn_bg"
+                      android:gravity="center"
+                      android:text="&#x2212;15"
+                      android:textColor="#1ED760"
+                      android:textSize="14sp"/>
+                  <TextView
+                      android:id="@+id/pos"
+                      android:layout_width="0dp"
+                      android:layout_height="wrap_content"
+                      android:layout_weight="1"
+                      android:gravity="center"
+                      android:text="&#x2014;"
+                      android:textColor="#B3B3B3"
+                      android:textSize="12sp"/>
+                  <TextView
+                      android:id="@+id/btnFwd15"
+                      android:layout_width="64dp"
+                      android:layout_height="34dp"
+                      android:background="@drawable/btn_bg"
+                      android:gravity="center"
+                      android:text="+15"
+                      android:textColor="#1ED760"
+                      android:textSize="14sp"/>
+              </LinearLayout>
           </LinearLayout>
           EOF
 
@@ -673,7 +754,7 @@ jobs:
           <?xml version="1.0" encoding="utf-8"?>
           <resources>
               <string name="app_name">SpBoost Widget</string>
-              <string name="widget_desc">Spotify Web в 1DM+: обложка, название и кнопки управления</string>
+              <string name="widget_desc">Spotify Web в 1DM+: обложка, кнопки и перемотка −15/+15 (4×2)</string>
               <string name="w_title_default">Spotify Web</string>
               <string name="w_sub_default">нажми, чтобы открыть в 1DM+</string>
               <string name="w_artist_default">Spotify · 1DM+</string>
@@ -684,7 +765,7 @@ jobs:
               <string name="pkg_plus">1DM+ (платный)</string>
               <string name="pkg_free">1DM (бесплатный)</string>
               <string name="pkg_any">Любой браузер по умолчанию</string>
-              <string name="hint_widget">2. Добавь виджет: рабочий стол → Виджеты → SpBoost Widget (4×1). Кнопки работают и без доступа к уведомлениям (как кнопки гарнитуры); с доступом виджет показывает обложку, название и точное состояние плеера.</string>
+              <string name="hint_widget">2. Добавь виджет: рабочий стол → Виджеты → SpBoost Widget (4×2). Если сессии нет, кнопка ▶ откроет браузер и попробует запустить воспроизведение (нужен мини-скрипт SpBoost Autoplay).</string>
               <string name="status_perm_ok">Доступ к уведомлениям: есть ✔</string>
               <string name="status_perm_no">Доступ к уведомлениям: нет ✖ — нажми кнопку ниже и включи SpBoost Widget</string>
               <string name="status_session">Сессия: %1$s · %2$s</string>
@@ -698,24 +779,24 @@ jobs:
           <?xml version="1.0" encoding="utf-8"?>
           <appwidget-provider xmlns:android="http://schemas.android.com/apk/res/android"
               android:minWidth="250dp"
-              android:minHeight="40dp"
+              android:minHeight="110dp"
               android:targetCellWidth="4"
-              android:targetCellHeight="1"
+              android:targetCellHeight="2"
               android:minResizeWidth="180dp"
               android:minResizeHeight="40dp"
               android:updatePeriodMillis="0"
               android:initialLayout="@layout/widget"
               android:previewImage="@mipmap/ic_launcher"
               android:previewLayout="@layout/widget"
-              android:resizeMode="horizontal"
+              android:resizeMode="horizontal|vertical"
               android:widgetCategory="home_screen"
               android:description="@string/widget_desc"/>
           EOF
 
       - name: Build APK
-        run: gradle assembleDebug --no-daemon --stacktrace
+        run: 'SDKM="$(command -v sdkmanager || echo "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager")"; yes | "$SDKM" --licenses > /dev/null 2>&1 || true; "$SDKM" "platforms;android-34" "build-tools;34.0.0" "platform-tools"; gradle assembleRelease --no-daemon --stacktrace; keytool -genkeypair -keystore sp.jks -alias sp -keyalg RSA -keysize 2048 -validity 10000 -storepass spboost -keypass spboost -dname "CN=SpBoost Widget"; BT="$ANDROID_HOME/build-tools/34.0.0"; "$BT/zipalign" -f 4 app/build/outputs/apk/release/app-release-unsigned.apk aligned.apk; "$BT/apksigner" sign --ks sp.jks --ks-pass pass:spboost --key-pass pass:spboost --out app/build/outputs/apk/release/app-release.apk aligned.apk'
 
       - uses: actions/upload-artifact@v4
         with:
-          name: SpBoostWidget-debug-apk
-          path: app/build/outputs/apk/debug/app-debug.apk
+          name: SpBoostWidget-release-apk
+          path: app/build/outputs/apk/release/app-release.apk
