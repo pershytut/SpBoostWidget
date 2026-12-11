@@ -108,12 +108,17 @@ jobs:
           import android.content.Context;
           import android.content.Intent;
           import android.content.SharedPreferences;
+          import android.content.pm.ActivityInfo;
+          import android.content.pm.ResolveInfo;
           import android.graphics.Bitmap;
           import android.media.MediaMetadata;
           import android.media.session.MediaController;
           import android.media.session.PlaybackState;
           import android.net.Uri;
+          import android.os.SystemClock;
+          import android.view.View;
           import android.widget.RemoteViews;
+          import java.util.List;
 
           public final class WidgetUi {
               public static final String PREFIX = "com.spboost.widget.cmd.";
@@ -134,6 +139,14 @@ jobs:
                   return PKG_PLUS;
               }
 
+              public static void noteOpen(Context c) {
+                  prefs(c).edit().putLong("lastOpen", System.currentTimeMillis()).apply();
+              }
+
+              public static boolean recentOpen(Context c) {
+                  return System.currentTimeMillis() - prefs(c).getLong("lastOpen", 0) < 12L * 3600L * 1000L;
+              }
+
               public static Intent openIntent(Context c, boolean autoplay) {
                   Intent i = new Intent(Intent.ACTION_VIEW,
                           Uri.parse(autoplay ? URL + "?spboost=play" : URL));
@@ -143,9 +156,42 @@ jobs:
                   return i;
               }
 
-              public static String fmt(long ms) {
-                  long t = Math.max(0, ms / 1000);
-                  return (t / 60) + ":" + (t % 60 < 10 ? "0" : "") + (t % 60);
+              // resolve the activity that handles web links inside 1DM (the browser,
+              // not the downloader launcher) so we can bring its task to front
+              public static ComponentName browserActivity(Context c) {
+                  try {
+                      String pkg = browserPackage(c);
+                      if (pkg == null) return null;
+                      Intent v = new Intent(Intent.ACTION_VIEW, Uri.parse(URL));
+                      v.setPackage(pkg);
+                      List<ResolveInfo> list = c.getPackageManager().queryIntentActivities(v, 0);
+                      ResolveInfo best = null;
+                      int bestScore = -99;
+                      if (list != null) for (ResolveInfo ri : list) {
+                          ActivityInfo ai = ri.activityInfo;
+                          if (ai == null) continue;
+                          String n = ai.name.toLowerCase();
+                          int sc = 0;
+                          if (n.contains("browser") || n.contains("lightning")) sc += 4;
+                          if (n.contains("download")) sc -= 4;
+                          if (sc > bestScore) { bestScore = sc; best = ri; }
+                      }
+                      if (best != null) {
+                          return new ComponentName(best.activityInfo.packageName, best.activityInfo.name);
+                      }
+                  } catch (Exception ignored) {}
+                  return null;
+              }
+
+              public static Intent resumeIntent(Context c) {
+                  ComponentName cn = browserActivity(c);
+                  if (cn == null) return null;
+                  Intent i = new Intent();
+                  i.setComponent(cn);
+                  i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK
+                          | Intent.FLAG_ACTIVITY_CLEAR_TOP
+                          | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+                  return i;
               }
 
               private static PendingIntent cmdPI(Context c, String cmd) {
@@ -200,14 +246,6 @@ jobs:
                           pos = SessionListenerService.positionMs(ps);
                           have = true;
                       }
-                  } else if (SessionListenerService.hadSession) {
-                      // session dropped (pause/tab idle): keep last track info, show as paused
-                      if (SessionListenerService.lastTitle != null) title = SessionListenerService.lastTitle;
-                      if (SessionListenerService.lastArtist != null) artist = SessionListenerService.lastArtist;
-                      pos = SessionListenerService.lastPos;
-                      dur = SessionListenerService.lastDur;
-                      have = dur > 0;
-                      playing = false;
                   }
 
                   if (art == null && prefs(c).getBoolean("art", true) && !title.equals(defTitle)) {
@@ -216,21 +254,36 @@ jobs:
                   }
 
                   rv.setTextViewText(R.id.title, title);
-                  rv.setTextViewText(R.id.artist, artist);
                   rv.setTextViewText(R.id.btnPlay, playing ? "\u23F8\uFE0E" : "\u25B6\uFE0E");
                   rv.setImageViewBitmap(R.id.cover, scaled(art));
 
-                  // browser opens ONLY from the cover icon
+                  // the cover icon is the ONLY thing that opens the browser
                   rv.setOnClickPendingIntent(R.id.coverWrap, openPI(c));
                   rv.setOnClickPendingIntent(R.id.btnPrev, cmdPI(c, "prev"));
                   rv.setOnClickPendingIntent(R.id.btnPlay, cmdPI(c, "toggle"));
                   rv.setOnClickPendingIntent(R.id.btnNext, cmdPI(c, "next"));
 
                   if (layout == R.layout.widget) {
-                      rv.setTextViewText(R.id.posLeft, have ? fmt(pos) : "\u2014");
-                      rv.setTextViewText(R.id.posRight, have && dur > 0 ? "-" + fmt(dur - pos) : "\u2014");
+                      // full-width scrolling title
+                      rv.setBoolean(R.id.title, "setSelected", true);
+                      long now = SystemClock.elapsedRealtime();
+                      boolean run = playing && have;
+                      // live elapsed timer (system-rendered, no polling)
+                      rv.setChronometer(R.id.elapsed, now - pos, "%s", run);
+                      // live remaining timer counting down
+                      if (dur > 0 && have) {
+                          rv.setViewVisibility(R.id.remaining, View.VISIBLE);
+                          rv.setViewVisibility(R.id.remDash, View.GONE);
+                          rv.setChronometer(R.id.remaining, now + Math.max(0, dur - pos), "\u2212%s", run);
+                          rv.setChronometerCountDown(R.id.remaining, true);
+                      } else {
+                          rv.setViewVisibility(R.id.remaining, View.GONE);
+                          rv.setViewVisibility(R.id.remDash, View.VISIBLE);
+                      }
                       rv.setOnClickPendingIntent(R.id.btnBack15, cmdPI(c, "back15"));
                       rv.setOnClickPendingIntent(R.id.btnFwd15, cmdPI(c, "fwd15"));
+                  } else {
+                      rv.setTextViewText(R.id.artist, artist);
                   }
                   return rv;
               }
@@ -282,7 +335,11 @@ jobs:
                               Bitmap b = load(title);
                               if (b != null) {
                                   synchronized (CACHE) { CACHE.put(title, b); }
-                                  WidgetUi.updateAll(app);
+                                  SessionListenerService s = SessionListenerService.instance;
+                                  if (s != null && s.controller() != null && s.controller().getMetadata() != null) {
+                                      String cur = s.controller().getMetadata().getString(android.media.MediaMetadata.METADATA_KEY_TITLE);
+                                      if (title.equals(cur)) WidgetUi.updateAll(app);
+                                  }
                               }
                           } catch (Exception ignored) {
                           } finally { PENDING.remove(title); }
@@ -350,15 +407,14 @@ jobs:
           import android.os.Handler;
           import android.os.Looper;
           import android.view.KeyEvent;
-          import android.widget.Toast;
 
           public abstract class SpWidgetBase extends AppWidgetProvider {
-              private static final long OPEN_COOLDOWN_MS = 25000;
-
               protected abstract int layout();
 
               @Override
               public void onUpdate(Context context, AppWidgetManager mgr, int[] ids) {
+                  SessionListenerService s = SessionListenerService.instance;
+                  if (s != null) s.refresh();
                   mgr.updateAppWidget(ids, WidgetUi.build(context, layout()));
               }
 
@@ -368,29 +424,23 @@ jobs:
                   if (a != null && a.startsWith(WidgetUi.PREFIX)) {
                       String cmd = a.substring(WidgetUi.PREFIX.length());
                       SessionListenerService s = SessionListenerService.instance;
-                      boolean live = s != null && s.controller() != null;
-                      boolean had = SessionListenerService.hadSession;
+                      if (s != null) s.refresh();
+                      boolean has = s != null && s.controller() != null;
 
                       if ("open".equals(cmd)) {
-                          if (live) {
-                              toast(context, R.string.toast_already);
-                          } else {
-                              openWithCooldown(context);
-                          }
+                          if (has || WidgetUi.recentOpen(context)) resume(context);
+                          else openUrl(context, false);
                       } else if ("toggle".equals(cmd)) {
-                          if (live) {
-                              s.handle("toggle");
-                          } else if (had) {
-                              toast(context, R.string.toast_hint_play);
-                          } else {
-                              openWithCooldown(context);
-                          }
+                          if (has) s.handle("toggle");
+                          else if (WidgetUi.recentOpen(context)) resume(context);
+                          else openUrl(context, true);
                       } else if ("back15".equals(cmd) || "fwd15".equals(cmd)) {
                           if (s != null) s.handle(cmd);
                       } else {
                           boolean ok = s != null && s.handle(cmd);
                           if (!ok) mediaKey(context, cmd);
                       }
+
                       final Context app = context.getApplicationContext();
                       new Handler(Looper.getMainLooper()).postDelayed(new Runnable() {
                           @Override public void run() { WidgetUi.updateAll(app); }
@@ -400,23 +450,27 @@ jobs:
                   super.onReceive(context, intent);
               }
 
-              // opens the autoplay page at most once per cooldown window
-              private static void openWithCooldown(Context c) {
-                  long now = System.currentTimeMillis();
-                  long last = WidgetUi.prefs(c).getLong("lastOpen", 0);
-                  if (now - last < OPEN_COOLDOWN_MS) {
-                      toast(c, R.string.toast_opening);
-                      return;
+              // bring the already-running browser task to front; no new tab
+              private static void resume(Context c) {
+                  Intent r = WidgetUi.resumeIntent(c);
+                  if (r != null) {
+                      try { c.startActivity(r); return; } catch (Exception ignored) {}
                   }
-                  WidgetUi.prefs(c).edit().putLong("lastOpen", now).apply();
-                  try { c.startActivity(WidgetUi.openIntent(c, true)); } catch (Exception ignored) {}
-                  toast(c, R.string.toast_opening);
+                  openUrl(c, false);
               }
 
-              private static void toast(Context c, int res) {
+              private static void openUrl(Context c, boolean autoplay) {
                   try {
-                      Toast.makeText(c.getApplicationContext(), res, Toast.LENGTH_SHORT).show();
-                  } catch (Exception ignored) {}
+                      c.startActivity(WidgetUi.openIntent(c, autoplay));
+                      WidgetUi.noteOpen(c);
+                  } catch (Exception e) {
+                      try {
+                          Intent i = WidgetUi.openIntent(c, autoplay);
+                          i.setPackage(null);
+                          c.startActivity(i);
+                          WidgetUi.noteOpen(c);
+                      } catch (Exception ignored) {}
+                  }
               }
 
               private static void mediaKey(Context c, String cmd) {
@@ -463,24 +517,16 @@ jobs:
 
           public class SessionListenerService extends NotificationListenerService {
               public static volatile SessionListenerService instance;
-              // last known track info, survives session drops (pause / tab idle)
-              public static volatile boolean hadSession;
-              public static volatile String lastTitle;
-              public static volatile String lastArtist;
-              public static volatile long lastPos;
-              public static volatile long lastDur;
-
               private MediaSessionManager msm;
               private MediaController mc;
               private ComponentName cn;
+              private long lastPick;
 
               private final MediaController.Callback cb = new MediaController.Callback() {
                   @Override public void onPlaybackStateChanged(PlaybackState state) {
-                      record();
                       WidgetUi.updateAll(getApplicationContext());
                   }
                   @Override public void onMetadataChanged(MediaMetadata md) {
-                      record();
                       WidgetUi.updateAll(getApplicationContext());
                   }
                   @Override public void onSessionDestroyed() { pick(); }
@@ -519,9 +565,28 @@ jobs:
                   super.onDestroy();
               }
 
-              // notifications themselves are ignored; only media sessions are used
-              @Override public void onNotificationPosted(StatusBarNotification sbn) {}
-              @Override public void onNotificationRemoved(StatusBarNotification sbn) {}
+              // media notifications appearing = playback started; re-scan sessions so
+              // the pause button shows up immediately, without waiting for a track change
+              @Override public void onNotificationPosted(StatusBarNotification sbn) { rescan(); }
+              @Override public void onNotificationRemoved(StatusBarNotification sbn) { rescan(); }
+
+              private void rescan() {
+                  if (mc != null && isTarget(mc)) return;
+                  refresh();
+              }
+
+              public void refresh() {
+                  long t = SystemClock.elapsedRealtime();
+                  if (t - lastPick < 300) return;
+                  if (mc != null && t - lastPick < 800) return;
+                  lastPick = t;
+                  pick();
+              }
+
+              private boolean isTarget(MediaController m) {
+                  String p = m.getPackageName();
+                  return WidgetUi.PKG_PLUS.equals(p) || WidgetUi.PKG_FREE.equals(p);
+              }
 
               public MediaController controller() { return mc; }
 
@@ -536,22 +601,6 @@ jobs:
                   return p;
               }
 
-              private void record() {
-                  if (mc == null) return;
-                  MediaMetadata md = mc.getMetadata();
-                  if (md != null) {
-                      String t = md.getString(MediaMetadata.METADATA_KEY_TITLE);
-                      String a = md.getString(MediaMetadata.METADATA_KEY_ARTIST);
-                      if (t != null && !t.isEmpty()) lastTitle = t;
-                      if (a != null && !a.isEmpty() && !a.startsWith("blob:") && !a.startsWith("http")) lastArtist = a;
-                      Long d = md.getLong(MediaMetadata.METADATA_KEY_DURATION);
-                      if (d != null && d > 0) lastDur = d;
-                  }
-                  PlaybackState ps = mc.getPlaybackState();
-                  if (ps != null) lastPos = positionMs(ps);
-                  hadSession = true;
-              }
-
               private void pick() {
                   try { choose(msm.getActiveSessions(cn)); }
                   catch (SecurityException e) { setController(null); }
@@ -562,8 +611,7 @@ jobs:
                   int bestScore = 0;
                   if (list != null) for (MediaController m : list) {
                       int score = 0;
-                      String p = m.getPackageName();
-                      if (WidgetUi.PKG_PLUS.equals(p) || WidgetUi.PKG_FREE.equals(p)) score += 4;
+                      if (isTarget(m)) score += 4;
                       PlaybackState ps = m.getPlaybackState();
                       if (ps != null && ps.getState() == PlaybackState.STATE_PLAYING) score += 2;
                       if (m.getMetadata() != null) score += 1;
@@ -577,9 +625,9 @@ jobs:
                       WidgetUi.updateAll(this);
                       return;
                   }
-                  if (mc != null) { record(); try { mc.unregisterCallback(cb); } catch (Exception ignored) {} }
+                  if (mc != null) { try { mc.unregisterCallback(cb); } catch (Exception ignored) {} }
                   mc = m;
-                  if (mc != null) { try { mc.registerCallback(cb); } catch (Exception ignored) {} record(); }
+                  if (mc != null) { try { mc.registerCallback(cb); } catch (Exception ignored) {} }
                   WidgetUi.updateAll(this);
               }
 
@@ -696,9 +744,22 @@ jobs:
                   });
                   root.addView(art);
 
+                  Button reset = new Button(this);
+                  reset.setText(R.string.btn_reset);
+                  reset.setOnClickListener(v -> {
+                      WidgetUi.prefs(this).edit().remove("lastOpen").apply();
+                      Toast.makeText(this, R.string.toast_reset, Toast.LENGTH_SHORT).show();
+                  });
+                  root.addView(reset);
+
                   Button refresh = new Button(this);
                   refresh.setText(R.string.btn_refresh);
-                  refresh.setOnClickListener(v -> { WidgetUi.updateAll(this); refreshStatus(); });
+                  refresh.setOnClickListener(v -> {
+                      SessionListenerService s = SessionListenerService.instance;
+                      if (s != null) s.refresh();
+                      WidgetUi.updateAll(this);
+                      refreshStatus();
+                  });
                   root.addView(refresh);
 
                   TextView hint = new TextView(this);
@@ -745,6 +806,8 @@ jobs:
                       MediaMetadata md = mc.getMetadata();
                       String t = md == null ? null : md.getString(MediaMetadata.METADATA_KEY_TITLE);
                       st += "\n" + getString(R.string.status_session, mc.getPackageName(), t == null ? "\u2014" : t);
+                      ComponentName ba = WidgetUi.browserActivity(this);
+                      st += "\n" + getString(R.string.status_browser, ba == null ? "\u2014" : ba.getClassName());
                   } else {
                       st += "\n" + getString(R.string.status_no_session);
                   }
@@ -759,6 +822,7 @@ jobs:
                       if (p != null) i.setPackage(p);
                       try {
                           startActivity(i);
+                          WidgetUi.noteOpen(this);
                           Toast.makeText(this, getString(R.string.toast_opened, p == null ? "browser" : p),
                                   Toast.LENGTH_SHORT).show();
                           return;
@@ -776,7 +840,7 @@ jobs:
               android:layout_height="match_parent"
               android:orientation="vertical"
               android:background="@drawable/widget_bg"
-              android:padding="10dp">
+              android:padding="8dp">
               <TextView
                   android:id="@+id/title"
                   android:layout_width="match_parent"
@@ -784,51 +848,41 @@ jobs:
                   android:text="@string/w_title_default"
                   android:textColor="#FFFFFF"
                   android:textSize="14sp"
-                  android:maxLines="1"
-                  android:ellipsize="end"/>
-              <TextView
-                  android:id="@+id/artist"
-                  android:layout_width="match_parent"
-                  android:layout_height="wrap_content"
-                  android:visibility="gone"
-                  android:text="@string/w_artist_default"/>
+                  android:gravity="center"
+                  android:singleLine="true"
+                  android:ellipsize="marquee"
+                  android:marqueeRepeatLimit="marquee_forever"
+                  android:scrollHorizontally="true"
+                  android:focusable="true"
+                  android:focusableInTouchMode="true"/>
               <LinearLayout
                   android:layout_width="match_parent"
                   android:layout_height="0dp"
-                  android:layout_weight="1"
+                  android:layout_weight="1.15"
                   android:orientation="horizontal"
                   android:gravity="center_vertical"
                   android:layout_marginTop="4dp">
-                  <LinearLayout
+                  <TextView
+                      android:id="@+id/btnBack15"
+                      android:layout_width="46dp"
+                      android:layout_height="34dp"
+                      android:background="@drawable/btn_bg"
+                      android:gravity="center"
+                      android:text="&#x2212;15"
+                      android:textColor="#1ED760"
+                      android:textSize="14sp"/>
+                  <Chronometer
+                      android:id="@+id/elapsed"
                       android:layout_width="0dp"
                       android:layout_height="wrap_content"
                       android:layout_weight="1"
-                      android:orientation="vertical"
-                      android:gravity="center_horizontal">
-                      <TextView
-                          android:id="@+id/posLeft"
-                          android:layout_width="wrap_content"
-                          android:layout_height="wrap_content"
-                          android:text="&#x2014;"
-                          android:textColor="#B3B3B3"
-                          android:textSize="13sp"/>
-                      <TextView
-                          android:id="@+id/btnBack15"
-                          android:layout_width="match_parent"
-                          android:layout_height="32dp"
-                          android:layout_marginTop="3dp"
-                          android:background="@drawable/btn_bg"
-                          android:gravity="center"
-                          android:text="&#x2212;15"
-                          android:textColor="#1ED760"
-                          android:textSize="13sp"/>
-                  </LinearLayout>
+                      android:gravity="center"
+                      android:textColor="#E6E6E6"
+                      android:textSize="13sp"/>
                   <FrameLayout
                       android:id="@+id/coverWrap"
                       android:layout_width="56dp"
                       android:layout_height="56dp"
-                      android:layout_marginStart="8dp"
-                      android:layout_marginEnd="8dp"
                       android:background="@drawable/cover_bg">
                       <TextView
                           android:layout_width="match_parent"
@@ -844,80 +898,74 @@ jobs:
                           android:scaleType="centerCrop"
                           android:contentDescription="@string/app_name"/>
                   </FrameLayout>
-                  <LinearLayout
+                  <FrameLayout
                       android:layout_width="0dp"
                       android:layout_height="wrap_content"
-                      android:layout_weight="1"
-                      android:orientation="vertical"
-                      android:gravity="center_horizontal">
-                      <TextView
-                          android:id="@+id/posRight"
-                          android:layout_width="wrap_content"
+                      android:layout_weight="1">
+                      <Chronometer
+                          android:id="@+id/remaining"
+                          android:layout_width="match_parent"
                           android:layout_height="wrap_content"
-                          android:text="&#x2014;"
+                          android:gravity="center"
                           android:textColor="#B3B3B3"
                           android:textSize="13sp"/>
                       <TextView
-                          android:id="@+id/btnFwd15"
+                          android:id="@+id/remDash"
                           android:layout_width="match_parent"
-                          android:layout_height="32dp"
-                          android:layout_marginTop="3dp"
-                          android:background="@drawable/btn_bg"
+                          android:layout_height="wrap_content"
                           android:gravity="center"
-                          android:text="+15"
-                          android:textColor="#1ED760"
+                          android:text="&#x2014;"
+                          android:textColor="#B3B3B3"
                           android:textSize="13sp"/>
-                  </LinearLayout>
+                  </FrameLayout>
+                  <TextView
+                      android:id="@+id/btnFwd15"
+                      android:layout_width="46dp"
+                      android:layout_height="34dp"
+                      android:background="@drawable/btn_bg"
+                      android:gravity="center"
+                      android:text="+15"
+                      android:textColor="#1ED760"
+                      android:textSize="14sp"/>
               </LinearLayout>
               <LinearLayout
                   android:layout_width="match_parent"
-                  android:layout_height="wrap_content"
+                  android:layout_height="0dp"
+                  android:layout_weight="1"
                   android:orientation="horizontal"
                   android:gravity="center_vertical"
                   android:layout_marginTop="6dp">
-                  <View
-                      android:layout_width="0dp"
-                      android:layout_height="1dp"
-                      android:layout_weight="1"/>
                   <TextView
                       android:id="@+id/btnPrev"
-                      android:layout_width="48dp"
-                      android:layout_height="48dp"
+                      android:layout_width="0dp"
+                      android:layout_height="match_parent"
+                      android:layout_weight="1"
                       android:background="@drawable/btn_bg"
                       android:gravity="center"
                       android:text="&#x23EE;&#xFE0E;"
                       android:textColor="#FFFFFF"
-                      android:textSize="20sp"/>
-                  <View
-                      android:layout_width="0dp"
-                      android:layout_height="1dp"
-                      android:layout_weight="1"/>
+                      android:textSize="22sp"/>
                   <TextView
                       android:id="@+id/btnPlay"
                       android:layout_width="56dp"
                       android:layout_height="56dp"
+                      android:layout_marginStart="8dp"
+                      android:layout_marginEnd="8dp"
                       android:background="@drawable/btn_play_bg"
                       android:gravity="center"
                       android:text="&#x25B6;&#xFE0E;"
                       android:textColor="#000000"
                       android:textSize="24sp"/>
-                  <View
-                      android:layout_width="0dp"
-                      android:layout_height="1dp"
-                      android:layout_weight="1"/>
                   <TextView
                       android:id="@+id/btnNext"
-                      android:layout_width="48dp"
-                      android:layout_height="48dp"
+                      android:layout_width="0dp"
+                      android:layout_height="match_parent"
+                      android:layout_weight="1"
                       android:background="@drawable/btn_bg"
                       android:gravity="center"
                       android:text="&#x23ED;&#xFE0E;"
                       android:textColor="#FFFFFF"
-                      android:textSize="20sp"/>
-                  <View
-                      android:layout_width="0dp"
-                      android:layout_height="1dp"
-                      android:layout_weight="1"/>
+                      android:textSize="22sp"/>
               </LinearLayout>
           </LinearLayout>
           EOF
@@ -1075,29 +1123,29 @@ jobs:
               <string name="app_name">SpBoost Widget</string>
               <string name="w42_label">SpBoost 4×2</string>
               <string name="w41_label">SpBoost 4×1</string>
-              <string name="widget_desc">Spotify Web в 1DM+: название, обложка, перемотка −15/+15, транспорт</string>
-              <string name="widget_desc_compact">Spotify Web в 1DM+: компактный пульт</string>
+              <string name="widget_desc">Название, обложка, живое время, −15/+15 и транспорт</string>
+              <string name="widget_desc_compact">Компактный пульт Spotify Web в 1DM+</string>
               <string name="w_title_default">Spotify Web</string>
-              <string name="w_sub_default">нажми на иконку, чтобы открыть</string>
+              <string name="w_sub_default">нажми на обложку, чтобы открыть</string>
               <string name="w_artist_default">Spotify · 1DM+</string>
               <string name="btn_perm">1. Доступ к уведомлениям (обложка и состояние)</string>
               <string name="btn_open">Открыть Spotify в 1DM+</string>
               <string name="btn_refresh">Обновить виджет и статус</string>
+              <string name="btn_reset">Забыть открытую вкладку (открыть заново при след. тапе)</string>
+              <string name="toast_reset">Память вкладки сброшена</string>
               <string name="pkg_title">Каким браузером открывать:</string>
               <string name="pkg_plus">1DM+ (платный)</string>
               <string name="pkg_free">1DM (бесплатный)</string>
               <string name="pkg_any">Любой браузер по умолчанию</string>
               <string name="art_toggle">Обложки из сети (поиск iTunes по названию трека)</string>
-              <string name="hint_widget">2. Добавь виджет: рабочий стол → Виджеты → SpBoost 4×2 (или 4×1). Браузер открывается только тапом по иконке и не чаще раза в 25 с; ▶ при паузе не создаёт вкладок, а подсказывает нажать Play во вкладке.</string>
+              <string name="hint_widget">2. Добавь виджет: рабочий стол → Виджеты → SpBoost 4×2 (или 4×1). Браузер открывается только тапом по обложке; если Spotify уже открыт — браузер просто разворачивается, новая вкладка не создаётся.</string>
               <string name="status_perm_ok">Доступ к уведомлениям: есть ✔</string>
               <string name="status_perm_no">Доступ к уведомлениям: нет ✖ — нажми кнопку ниже и включи SpBoost Widget</string>
               <string name="status_session">Сессия: %1$s · %2$s</string>
+              <string name="status_browser">Активность браузера: %1$s</string>
               <string name="status_no_session">Медиасессия не найдена — запусти трек в 1DM+</string>
               <string name="toast_opened">Открываю: %1$s</string>
               <string name="toast_fail">1DM не найден — выбери «Любой браузер» или установи 1DM+</string>
-              <string name="toast_already">Spotify уже открыт и играет</string>
-              <string name="toast_opening">Открываю Spotify в 1DM+…</string>
-              <string name="toast_hint_play">Трек на паузе во вкладке Spotify — нажми Play там или ⏭ здесь</string>
           </resources>
           EOF
 
