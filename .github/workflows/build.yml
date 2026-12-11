@@ -1,0 +1,710 @@
+name: Build SpBoost Widget
+on: [push, workflow_dispatch]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: android-actions/setup-android@v3
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+
+      - name: Generate project
+        shell: bash
+        run: |
+          set -e
+          mkdir -p app/src/main/java/com/spboost/widget
+          mkdir -p app/src/main/res/layout app/src/main/res/drawable app/src/main/res/xml app/src/main/res/values app/src/main/res/mipmap-anydpi-v26
+
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = 'SpBoostWidget'
+          include ':app'
+          EOF
+
+          cat > build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.5.2' apply false }
+          EOF
+
+          cat > gradle.properties <<'EOF'
+          org.gradle.jvmargs=-Xmx2g -Dfile.encoding=UTF-8
+          EOF
+
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' }
+          android {
+              namespace 'com.spboost.widget'
+              compileSdk 34
+              defaultConfig {
+                  applicationId "com.spboost.widget"
+                  minSdk 26
+                  targetSdk 34
+                  versionCode 1
+                  versionName "1.0"
+              }
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+              }
+          }
+          EOF
+
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <queries>
+                  <package android:name="idm.internet.download.manager.plus"/>
+                  <package android:name="idm.internet.download.manager"/>
+              </queries>
+              <application
+                  android:label="@string/app_name"
+                  android:icon="@mipmap/ic_launcher"
+                  android:theme="@android:style/Theme.Material.NoActionBar"
+                  android:allowBackup="true">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                      </intent-filter>
+                  </activity>
+                  <receiver android:name=".SpWidgetProvider" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.appwidget.action.APPWIDGET_UPDATE"/>
+                      </intent-filter>
+                      <meta-data android:name="android.appwidget.provider" android:resource="@xml/widget_info"/>
+                  </receiver>
+                  <service
+                      android:name=".SessionListenerService"
+                      android:exported="true"
+                      android:label="@string/app_name"
+                      android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
+                      <intent-filter>
+                          <action android:name="android.service.notification.NotificationListenerService"/>
+                      </intent-filter>
+                  </service>
+              </application>
+          </manifest>
+          EOF
+
+          cat > app/src/main/java/com/spboost/widget/WidgetUi.java <<'EOF'
+          package com.spboost.widget;
+
+          import android.app.PendingIntent;
+          import android.appwidget.AppWidgetManager;
+          import android.content.ComponentName;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.content.SharedPreferences;
+          import android.graphics.Bitmap;
+          import android.media.MediaMetadata;
+          import android.media.session.MediaController;
+          import android.media.session.PlaybackState;
+          import android.net.Uri;
+          import android.widget.RemoteViews;
+
+          public final class WidgetUi {
+              public static final String PREFIX = "com.spboost.widget.cmd.";
+              public static final String URL = "https://open.spotify.com/";
+              public static final String PKG_PLUS = "idm.internet.download.manager.plus";
+              public static final String PKG_FREE = "idm.internet.download.manager";
+
+              private WidgetUi() {}
+
+              public static SharedPreferences prefs(Context c) {
+                  return c.getSharedPreferences("spw", Context.MODE_PRIVATE);
+              }
+
+              public static String browserPackage(Context c) {
+                  String v = prefs(c).getString("pkg", "plus");
+                  if ("free".equals(v)) return PKG_FREE;
+                  if ("any".equals(v)) return null;
+                  return PKG_PLUS;
+              }
+
+              public static Intent openIntent(Context c) {
+                  Intent i = new Intent(Intent.ACTION_VIEW, Uri.parse(URL));
+                  i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                  String pkg = browserPackage(c);
+                  if (pkg != null) i.setPackage(pkg);
+                  return i;
+              }
+
+              private static PendingIntent cmdPI(Context c, String cmd) {
+                  Intent i = new Intent(c, SpWidgetProvider.class).setAction(PREFIX + cmd);
+                  return PendingIntent.getBroadcast(c, cmd.hashCode(), i,
+                          PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+              }
+
+              private static PendingIntent openPI(Context c) {
+                  return PendingIntent.getActivity(c, 999, openIntent(c),
+                          PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+              }
+
+              private static Bitmap scaled(Bitmap b) {
+                  if (b == null) return null;
+                  int w = b.getWidth(), h = b.getHeight(), max = 256;
+                  if (w <= max && h <= max) return b;
+                  float k = max / (float) Math.max(w, h);
+                  return Bitmap.createScaledBitmap(b,
+                          Math.max(1, Math.round(w * k)), Math.max(1, Math.round(h * k)), true);
+              }
+
+              public static RemoteViews build(Context c) {
+                  RemoteViews rv = new RemoteViews(c.getPackageName(), R.layout.widget);
+                  String title = c.getString(R.string.w_title_default);
+                  String artist = c.getString(R.string.w_sub_default);
+                  boolean playing = false;
+                  Bitmap art = null;
+
+                  SessionListenerService s = SessionListenerService.instance;
+                  MediaController mc = s == null ? null : s.controller();
+                  if (mc != null) {
+                      MediaMetadata md = mc.getMetadata();
+                      if (md != null) {
+                          String t = md.getString(MediaMetadata.METADATA_KEY_TITLE);
+                          String a = md.getString(MediaMetadata.METADATA_KEY_ARTIST);
+                          if (t != null && !t.isEmpty()) title = t;
+                          artist = (a != null && !a.isEmpty()) ? a : c.getString(R.string.w_artist_default);
+                          art = md.getBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART);
+                          if (art == null) art = md.getBitmap(MediaMetadata.METADATA_KEY_ART);
+                      }
+                      PlaybackState ps = mc.getPlaybackState();
+                      playing = ps != null && ps.getState() == PlaybackState.STATE_PLAYING;
+                  }
+
+                  rv.setTextViewText(R.id.title, title);
+                  rv.setTextViewText(R.id.artist, artist);
+                  rv.setTextViewText(R.id.btnPlay, playing ? "\u23F8\uFE0E" : "\u25B6\uFE0E");
+                  rv.setImageViewBitmap(R.id.cover, scaled(art));
+
+                  PendingIntent open = openPI(c);
+                  rv.setOnClickPendingIntent(R.id.coverWrap, open);
+                  rv.setOnClickPendingIntent(R.id.info, open);
+                  rv.setOnClickPendingIntent(R.id.btnPrev, cmdPI(c, "prev"));
+                  rv.setOnClickPendingIntent(R.id.btnPlay, cmdPI(c, "toggle"));
+                  rv.setOnClickPendingIntent(R.id.btnNext, cmdPI(c, "next"));
+                  return rv;
+              }
+
+              public static void updateAll(Context c) {
+                  AppWidgetManager m = AppWidgetManager.getInstance(c);
+                  if (m == null) return;
+                  m.updateAppWidget(new ComponentName(c, SpWidgetProvider.class), build(c));
+              }
+          }
+          EOF
+
+          cat > app/src/main/java/com/spboost/widget/SpWidgetProvider.java <<'EOF'
+          package com.spboost.widget;
+
+          import android.appwidget.AppWidgetManager;
+          import android.appwidget.AppWidgetProvider;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.media.AudioManager;
+          import android.os.Handler;
+          import android.os.Looper;
+          import android.view.KeyEvent;
+
+          public class SpWidgetProvider extends AppWidgetProvider {
+              @Override
+              public void onUpdate(Context context, AppWidgetManager mgr, int[] ids) {
+                  WidgetUi.updateAll(context);
+              }
+
+              @Override
+              public void onReceive(Context context, Intent intent) {
+                  String a = intent.getAction();
+                  if (a != null && a.startsWith(WidgetUi.PREFIX)) {
+                      String cmd = a.substring(WidgetUi.PREFIX.length());
+                      SessionListenerService s = SessionListenerService.instance;
+                      boolean ok = s != null && s.handle(cmd);
+                      if (!ok) mediaKey(context, cmd);
+                      final Context app = context.getApplicationContext();
+                      new Handler(Looper.getMainLooper()).postDelayed(new Runnable() {
+                          @Override public void run() { WidgetUi.updateAll(app); }
+                      }, 300);
+                      return;
+                  }
+                  super.onReceive(context, intent);
+              }
+
+              private static void mediaKey(Context c, String cmd) {
+                  int code;
+                  if ("prev".equals(cmd)) code = KeyEvent.KEYCODE_MEDIA_PREVIOUS;
+                  else if ("next".equals(cmd)) code = KeyEvent.KEYCODE_MEDIA_NEXT;
+                  else code = KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE;
+                  AudioManager am = (AudioManager) c.getSystemService(Context.AUDIO_SERVICE);
+                  if (am == null) return;
+                  am.dispatchMediaKeyEvent(new KeyEvent(KeyEvent.ACTION_DOWN, code));
+                  am.dispatchMediaKeyEvent(new KeyEvent(KeyEvent.ACTION_UP, code));
+              }
+          }
+          EOF
+
+          cat > app/src/main/java/com/spboost/widget/SessionListenerService.java <<'EOF'
+          package com.spboost.widget;
+
+          import android.content.ComponentName;
+          import android.media.MediaMetadata;
+          import android.media.session.MediaController;
+          import android.media.session.MediaSessionManager;
+          import android.media.session.PlaybackState;
+          import android.service.notification.NotificationListenerService;
+          import android.service.notification.StatusBarNotification;
+          import java.util.List;
+
+          public class SessionListenerService extends NotificationListenerService {
+              public static volatile SessionListenerService instance;
+              private MediaSessionManager msm;
+              private MediaController mc;
+              private ComponentName cn;
+
+              private final MediaController.Callback cb = new MediaController.Callback() {
+                  @Override public void onPlaybackStateChanged(PlaybackState state) {
+                      WidgetUi.updateAll(getApplicationContext());
+                  }
+                  @Override public void onMetadataChanged(MediaMetadata md) {
+                      WidgetUi.updateAll(getApplicationContext());
+                  }
+                  @Override public void onSessionDestroyed() { pick(); }
+              };
+
+              private final MediaSessionManager.OnActiveSessionsChangedListener sessionsChanged =
+                      new MediaSessionManager.OnActiveSessionsChangedListener() {
+                          @Override public void onActiveSessionsChanged(List<MediaController> list) {
+                              choose(list);
+                          }
+                      };
+
+              @Override public void onCreate() {
+                  super.onCreate();
+                  instance = this;
+                  cn = new ComponentName(this, SessionListenerService.class);
+                  msm = (MediaSessionManager) getSystemService(MEDIA_SESSION_SERVICE);
+              }
+
+              @Override public void onListenerConnected() {
+                  try {
+                      msm.addOnActiveSessionsChangedListener(sessionsChanged, cn);
+                      choose(msm.getActiveSessions(cn));
+                  } catch (SecurityException ignored) {}
+                  WidgetUi.updateAll(this);
+              }
+
+              @Override public void onListenerDisconnected() {
+                  try { msm.removeOnActiveSessionsChangedListener(sessionsChanged); } catch (Exception ignored) {}
+              }
+
+              @Override public void onDestroy() {
+                  instance = null;
+                  if (mc != null) { try { mc.unregisterCallback(cb); } catch (Exception ignored) {} mc = null; }
+                  try { msm.removeOnActiveSessionsChangedListener(sessionsChanged); } catch (Exception ignored) {}
+                  super.onDestroy();
+              }
+
+              // notifications themselves are ignored; only media sessions are used
+              @Override public void onNotificationPosted(StatusBarNotification sbn) {}
+              @Override public void onNotificationRemoved(StatusBarNotification sbn) {}
+
+              public MediaController controller() { return mc; }
+
+              private void pick() {
+                  try { choose(msm.getActiveSessions(cn)); }
+                  catch (SecurityException e) { setController(null); }
+              }
+
+              private void choose(List<MediaController> list) {
+                  MediaController best = null;
+                  int bestScore = 0;
+                  if (list != null) for (MediaController m : list) {
+                      int score = 0;
+                      String p = m.getPackageName();
+                      if (WidgetUi.PKG_PLUS.equals(p) || WidgetUi.PKG_FREE.equals(p)) score += 4;
+                      PlaybackState ps = m.getPlaybackState();
+                      if (ps != null && ps.getState() == PlaybackState.STATE_PLAYING) score += 2;
+                      if (m.getMetadata() != null) score += 1;
+                      if (score > 0 && score > bestScore) { bestScore = score; best = m; }
+                  }
+                  setController(best);
+              }
+
+              private void setController(MediaController m) {
+                  if (mc != null && m != null && mc.getSessionToken().equals(m.getSessionToken())) {
+                      WidgetUi.updateAll(this);
+                      return;
+                  }
+                  if (mc != null) { try { mc.unregisterCallback(cb); } catch (Exception ignored) {} }
+                  mc = m;
+                  if (mc != null) { try { mc.registerCallback(cb); } catch (Exception ignored) {} }
+                  WidgetUi.updateAll(this);
+              }
+
+              public boolean handle(String cmd) {
+                  MediaController m = mc;
+                  if (m == null) { pick(); m = mc; }
+                  if (m == null) return false;
+                  MediaController.TransportControls t = m.getTransportControls();
+                  if ("prev".equals(cmd)) { t.skipToPrevious(); return true; }
+                  if ("next".equals(cmd)) { t.skipToNext(); return true; }
+                  if ("toggle".equals(cmd)) {
+                      PlaybackState ps = m.getPlaybackState();
+                      boolean playing = ps != null && ps.getState() == PlaybackState.STATE_PLAYING;
+                      if (playing) t.pause(); else t.play();
+                      return true;
+                  }
+                  return false;
+              }
+          }
+          EOF
+
+          cat > app/src/main/java/com/spboost/widget/MainActivity.java <<'EOF'
+          package com.spboost.widget;
+
+          import android.app.Activity;
+          import android.content.ComponentName;
+          import android.content.Intent;
+          import android.graphics.Color;
+          import android.media.MediaMetadata;
+          import android.media.session.MediaController;
+          import android.net.Uri;
+          import android.os.Bundle;
+          import android.provider.Settings;
+          import android.widget.Button;
+          import android.widget.LinearLayout;
+          import android.widget.RadioButton;
+          import android.widget.RadioGroup;
+          import android.widget.ScrollView;
+          import android.widget.TextView;
+          import android.widget.Toast;
+
+          public class MainActivity extends Activity {
+              private TextView status;
+
+              @Override protected void onCreate(Bundle b) {
+                  super.onCreate(b);
+                  int pad = dp(20);
+                  LinearLayout root = new LinearLayout(this);
+                  root.setOrientation(LinearLayout.VERTICAL);
+                  root.setPadding(pad, pad, pad, pad);
+                  root.setBackgroundColor(Color.parseColor("#121212"));
+
+                  TextView title = new TextView(this);
+                  title.setText(R.string.app_name);
+                  title.setTextColor(Color.parseColor("#1ED760"));
+                  title.setTextSize(22);
+                  root.addView(title);
+
+                  status = new TextView(this);
+                  status.setTextColor(Color.parseColor("#B3B3B3"));
+                  status.setPadding(0, dp(12), 0, dp(12));
+                  root.addView(status);
+
+                  Button perm = new Button(this);
+                  perm.setText(R.string.btn_perm);
+                  perm.setOnClickListener(v ->
+                          startActivity(new Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)));
+                  root.addView(perm);
+
+                  Button open = new Button(this);
+                  open.setText(R.string.btn_open);
+                  open.setOnClickListener(v -> openSpotify());
+                  root.addView(open);
+
+                  TextView pkgTitle = new TextView(this);
+                  pkgTitle.setText(R.string.pkg_title);
+                  pkgTitle.setTextColor(Color.WHITE);
+                  pkgTitle.setPadding(0, dp(16), 0, dp(4));
+                  root.addView(pkgTitle);
+
+                  RadioGroup rg = new RadioGroup(this);
+                  RadioButton plus = rb(R.string.pkg_plus, 1);
+                  RadioButton free = rb(R.string.pkg_free, 2);
+                  RadioButton any = rb(R.string.pkg_any, 3);
+                  rg.addView(plus); rg.addView(free); rg.addView(any);
+                  String cur = WidgetUi.prefs(this).getString("pkg", "plus");
+                  ("free".equals(cur) ? free : "any".equals(cur) ? any : plus).setChecked(true);
+                  rg.setOnCheckedChangeListener((g, id) -> {
+                      String v = id == 2 ? "free" : id == 3 ? "any" : "plus";
+                      WidgetUi.prefs(this).edit().putString("pkg", v).apply();
+                      WidgetUi.updateAll(this);
+                  });
+                  root.addView(rg);
+
+                  Button refresh = new Button(this);
+                  refresh.setText(R.string.btn_refresh);
+                  refresh.setOnClickListener(v -> { WidgetUi.updateAll(this); refreshStatus(); });
+                  root.addView(refresh);
+
+                  TextView hint = new TextView(this);
+                  hint.setText(R.string.hint_widget);
+                  hint.setTextColor(Color.parseColor("#8A8A8A"));
+                  hint.setPadding(0, dp(16), 0, 0);
+                  root.addView(hint);
+
+                  ScrollView sv = new ScrollView(this);
+                  sv.setBackgroundColor(Color.parseColor("#121212"));
+                  sv.addView(root);
+                  setContentView(sv);
+              }
+
+              @Override protected void onResume() {
+                  super.onResume();
+                  refreshStatus();
+                  WidgetUi.updateAll(this);
+              }
+
+              private RadioButton rb(int textRes, int id) {
+                  RadioButton r = new RadioButton(this);
+                  r.setId(id);
+                  r.setText(textRes);
+                  r.setTextColor(Color.WHITE);
+                  return r;
+              }
+
+              private int dp(int v) {
+                  return Math.round(v * getResources().getDisplayMetrics().density);
+              }
+
+              private boolean nlsEnabled() {
+                  String flat = new ComponentName(this, SessionListenerService.class).flattenToString();
+                  String en = Settings.Secure.getString(getContentResolver(), "enabled_notification_listeners");
+                  return en != null && en.contains(flat);
+              }
+
+              private void refreshStatus() {
+                  String st = getString(nlsEnabled() ? R.string.status_perm_ok : R.string.status_perm_no);
+                  SessionListenerService s = SessionListenerService.instance;
+                  MediaController mc = s == null ? null : s.controller();
+                  if (mc != null) {
+                      MediaMetadata md = mc.getMetadata();
+                      String t = md == null ? null : md.getString(MediaMetadata.METADATA_KEY_TITLE);
+                      st += "\n" + getString(R.string.status_session, mc.getPackageName(), t == null ? "\u2014" : t);
+                  } else {
+                      st += "\n" + getString(R.string.status_no_session);
+                  }
+                  status.setText(st);
+              }
+
+              private void openSpotify() {
+                  String[] pkgs = { WidgetUi.PKG_PLUS, WidgetUi.PKG_FREE, null };
+                  for (String p : pkgs) {
+                      Intent i = new Intent(Intent.ACTION_VIEW, Uri.parse(WidgetUi.URL));
+                      i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                      if (p != null) i.setPackage(p);
+                      try {
+                          startActivity(i);
+                          Toast.makeText(this, getString(R.string.toast_opened, p == null ? "browser" : p),
+                                  Toast.LENGTH_SHORT).show();
+                          return;
+                      } catch (Exception ignored) {}
+                  }
+                  Toast.makeText(this, R.string.toast_fail, Toast.LENGTH_LONG).show();
+              }
+          }
+          EOF
+
+          cat > app/src/main/res/layout/widget.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+              android:layout_width="match_parent"
+              android:layout_height="match_parent"
+              android:orientation="horizontal"
+              android:gravity="center_vertical"
+              android:background="@drawable/widget_bg"
+              android:padding="8dp">
+              <FrameLayout
+                  android:id="@+id/coverWrap"
+                  android:layout_width="48dp"
+                  android:layout_height="48dp"
+                  android:background="@drawable/cover_bg">
+                  <TextView
+                      android:layout_width="match_parent"
+                      android:layout_height="match_parent"
+                      android:gravity="center"
+                      android:text="&#x266A;"
+                      android:textColor="#1ED760"
+                      android:textSize="22sp"/>
+                  <ImageView
+                      android:id="@+id/cover"
+                      android:layout_width="match_parent"
+                      android:layout_height="match_parent"
+                      android:scaleType="centerCrop"
+                      android:contentDescription="@string/app_name"/>
+              </FrameLayout>
+              <LinearLayout
+                  android:id="@+id/info"
+                  android:layout_width="0dp"
+                  android:layout_height="wrap_content"
+                  android:layout_weight="1"
+                  android:orientation="vertical"
+                  android:paddingStart="10dp"
+                  android:paddingEnd="6dp">
+                  <TextView
+                      android:id="@+id/title"
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:text="@string/w_title_default"
+                      android:textColor="#FFFFFF"
+                      android:textSize="14sp"
+                      android:maxLines="1"
+                      android:ellipsize="end"/>
+                  <TextView
+                      android:id="@+id/artist"
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:text="@string/w_sub_default"
+                      android:textColor="#B3B3B3"
+                      android:textSize="11sp"
+                      android:maxLines="1"
+                      android:ellipsize="end"/>
+              </LinearLayout>
+              <TextView
+                  android:id="@+id/btnPrev"
+                  android:layout_width="40dp"
+                  android:layout_height="40dp"
+                  android:layout_marginStart="4dp"
+                  android:background="@drawable/btn_bg"
+                  android:gravity="center"
+                  android:text="&#x23EE;&#xFE0E;"
+                  android:textColor="#FFFFFF"
+                  android:textSize="18sp"/>
+              <TextView
+                  android:id="@+id/btnPlay"
+                  android:layout_width="46dp"
+                  android:layout_height="46dp"
+                  android:layout_marginStart="6dp"
+                  android:background="@drawable/btn_play_bg"
+                  android:gravity="center"
+                  android:text="&#x25B6;&#xFE0E;"
+                  android:textColor="#000000"
+                  android:textSize="20sp"/>
+              <TextView
+                  android:id="@+id/btnNext"
+                  android:layout_width="40dp"
+                  android:layout_height="40dp"
+                  android:layout_marginStart="6dp"
+                  android:background="@drawable/btn_bg"
+                  android:gravity="center"
+                  android:text="&#x23ED;&#xFE0E;"
+                  android:textColor="#FFFFFF"
+                  android:textSize="18sp"/>
+          </LinearLayout>
+          EOF
+
+          cat > app/src/main/res/drawable/widget_bg.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
+              <solid android:color="#E6181818"/>
+              <corners android:radius="20dp"/>
+              <stroke android:width="1dp" android:color="#331ED760"/>
+          </shape>
+          EOF
+
+          cat > app/src/main/res/drawable/cover_bg.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
+              <solid android:color="#222222"/>
+              <corners android:radius="10dp"/>
+          </shape>
+          EOF
+
+          cat > app/src/main/res/drawable/btn_bg.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
+              <solid android:color="#2A2A2A"/>
+              <corners android:radius="12dp"/>
+          </shape>
+          EOF
+
+          cat > app/src/main/res/drawable/btn_play_bg.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="oval">
+              <solid android:color="#1ED760"/>
+          </shape>
+          EOF
+
+          cat > app/src/main/res/drawable/ic_launcher_fg.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="108dp" android:height="108dp"
+              android:viewportWidth="108" android:viewportHeight="108">
+              <group android:translateX="30" android:translateY="30" android:scaleX="2" android:scaleY="2">
+                  <path android:fillColor="#1ED760"
+                      android:pathData="M12,3v10.55c-0.59,-0.34 -1.27,-0.55 -2,-0.55 -2.21,0 -4,1.79 -4,4s1.79,4 4,4 4,-1.79 4,-4V7h4V3h-6z"/>
+              </group>
+          </vector>
+          EOF
+
+          cat > app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+              <background android:drawable="@color/icon_bg"/>
+              <foreground android:drawable="@drawable/ic_launcher_fg"/>
+          </adaptive-icon>
+          EOF
+
+          cat > app/src/main/res/values/colors.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <color name="icon_bg">#121212</color>
+          </resources>
+          EOF
+
+          cat > app/src/main/res/values/strings.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <string name="app_name">SpBoost Widget</string>
+              <string name="widget_desc">Spotify Web в 1DM+: обложка, название и кнопки управления</string>
+              <string name="w_title_default">Spotify Web</string>
+              <string name="w_sub_default">нажми, чтобы открыть в 1DM+</string>
+              <string name="w_artist_default">Spotify · 1DM+</string>
+              <string name="btn_perm">1. Доступ к уведомлениям (обложка и состояние)</string>
+              <string name="btn_open">Открыть Spotify в 1DM+</string>
+              <string name="btn_refresh">Обновить виджет и статус</string>
+              <string name="pkg_title">Каким браузером открывать:</string>
+              <string name="pkg_plus">1DM+ (платный)</string>
+              <string name="pkg_free">1DM (бесплатный)</string>
+              <string name="pkg_any">Любой браузер по умолчанию</string>
+              <string name="hint_widget">2. Добавь виджет: рабочий стол → Виджеты → SpBoost Widget (4×1). Кнопки работают и без доступа к уведомлениям (как кнопки гарнитуры); с доступом виджет показывает обложку, название и точное состояние плеера.</string>
+              <string name="status_perm_ok">Доступ к уведомлениям: есть ✔</string>
+              <string name="status_perm_no">Доступ к уведомлениям: нет ✖ — нажми кнопку ниже и включи SpBoost Widget</string>
+              <string name="status_session">Сессия: %1$s · %2$s</string>
+              <string name="status_no_session">Медиасессия не найдена — запусти трек в 1DM+</string>
+              <string name="toast_opened">Открываю: %1$s</string>
+              <string name="toast_fail">1DM не найден — выбери «Любой браузер» или установи 1DM+</string>
+          </resources>
+          EOF
+
+          cat > app/src/main/res/xml/widget_info.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <appwidget-provider xmlns:android="http://schemas.android.com/apk/res/android"
+              android:minWidth="250dp"
+              android:minHeight="40dp"
+              android:targetCellWidth="4"
+              android:targetCellHeight="1"
+              android:minResizeWidth="180dp"
+              android:minResizeHeight="40dp"
+              android:updatePeriodMillis="0"
+              android:initialLayout="@layout/widget"
+              android:previewImage="@mipmap/ic_launcher"
+              android:previewLayout="@layout/widget"
+              android:resizeMode="horizontal"
+              android:widgetCategory="home_screen"
+              android:description="@string/widget_desc"/>
+          EOF
+
+      - name: Build APK
+        run: gradle assembleDebug --no-daemon --stacktrace
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SpBoostWidget-debug-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
